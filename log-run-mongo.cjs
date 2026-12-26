@@ -47,6 +47,263 @@ function sendDiscordEmbed(webhookUrl, payload) {
     });
 }
 
+// Normalize optional telemetry values while preserving numeric 0
+function normalizeNullableTelemetry(raw) {
+    if (raw === undefined || raw === null) return null;
+    const trimmed = String(raw).trim();
+    if (trimmed === '' || trimmed.toLowerCase() === 'none') return null;
+    return trimmed;
+}
+
+// Parse last BOT-SCORE-TELEMETRY event line emitted by AccountRunner.ts
+function parseBotScoreTelemetry(logContent) {
+    if (!logContent) return null;
+    const matches = [...String(logContent).matchAll(/BOT-SCORE-TELEMETRY\s*\|([^\r\n]+)/g)];
+    if (matches.length === 0) return null;
+
+    const lastLine = matches[matches.length - 1][1];
+    const fields = {};
+    for (const part of lastLine.split('|')) {
+        const eqIdx = part.indexOf('=');
+        if (eqIdx === -1) continue;
+        const key = part.slice(0, eqIdx).trim();
+        const val = part.slice(eqIdx + 1).trim();
+        fields[key] = val;
+    }
+
+    const rawWarningStatus = (fields.warningStatus || 'unknown').toLowerCase();
+    const warning_status = ['clear', 'restricted', 'unknown'].includes(rawWarningStatus)
+        ? rawWarningStatus
+        : 'unknown';
+
+    const rawWarnings = fields.warnings || '';
+    const bot_warnings =
+        rawWarnings === '' || rawWarnings === 'none' || rawWarnings === 'unavailable'
+            ? ''
+            : rawWarnings;
+
+    const rawRbs = normalizeNullableTelemetry(fields.rbs);
+    const rbs =
+        rawRbs === null
+            ? null
+            : /^-?\d+(?:\.\d+)?$/.test(rawRbs)
+              ? Number(rawRbs)
+              : rawRbs;
+
+    return {
+        warning_status,
+        bot_warnings,
+        bot_score_source: normalizeNullableTelemetry(fields.source),
+        rbs,
+        rbs_upd: normalizeNullableTelemetry(fields.rbsUpd),
+        serp_bot_score_upd: normalizeNullableTelemetry(fields.serpBotScoreUpd),
+        ads_bot_score_upd: normalizeNullableTelemetry(fields.adsBotScoreUpd),
+        bot_score_checked_at: new Date().toISOString()
+    };
+}
+
+// Parse last v5 ACCOUNT-SKIP / ACCOUNT-END line (with legacy v4 Skipped account fallback)
+function parseAccountSummaryEvent(logContent) {
+    if (!logContent) return null;
+    const text = String(logContent);
+
+    const v5Matches = [...text.matchAll(/Finished account:\s+(\S+)\s*\|([^\r\n]+)/g)];
+    if (v5Matches.length > 0) {
+        const last = v5Matches[v5Matches.length - 1];
+        const rest = last[2];
+        const gainedMatch = rest.match(/pointsGained=(\d+|unknown)/i);
+        const prevMatch = rest.match(/previousBalance=(\d+)/i);
+        const currMatch = rest.match(/currentBalance=(\d+)/i);
+        const durMatch = rest.match(/durationSeconds=([\d.]+)/i);
+        const statusMatch = rest.match(/status=(\S+)/i);
+
+        let reason = null;
+        const quotedReason = rest.match(/\|\s*reason=("(?:\\.|[^"\\])*")/);
+        if (quotedReason) {
+            try {
+                reason = JSON.parse(quotedReason[1]);
+            } catch (_) {
+                reason = quotedReason[1].slice(1, -1);
+            }
+        } else {
+            const rawReason = rest.match(/\|\s*reason=([^|]+)/);
+            if (rawReason) reason = rawReason[1].trim();
+        }
+
+        return {
+            schema: 'v5',
+            email: last[1].trim(),
+            pointsGained: gainedMatch && gainedMatch[1] !== 'unknown' ? parseInt(gainedMatch[1], 10) : null,
+            previousBalance: prevMatch ? parseInt(prevMatch[1], 10) : null,
+            currentBalance: currMatch ? parseInt(currMatch[1], 10) : null,
+            durationSeconds: durMatch ? parseFloat(durMatch[1]) : null,
+            status: statusMatch ? statusMatch[1].toLowerCase() : null,
+            reason
+        };
+    }
+
+    const v4Matches = [...text.matchAll(/Skipped account:\s+(\S+)\s*\|\s*reason=(\S+)/g)];
+    if (v4Matches.length > 0) {
+        const last = v4Matches[v4Matches.length - 1];
+        return {
+            schema: 'v4',
+            email: last[1].trim(),
+            pointsGained: null,
+            previousBalance: null,
+            currentBalance: null,
+            durationSeconds: null,
+            status: 'skipped',
+            reason: last[2].trim()
+        };
+    }
+
+    return null;
+}
+
+// Classify native v5 deferral reasons (aligned with mgrimace/rewards-dashboard)
+const V5_DEFERRALS = [
+    { kind: 'bot-score', re: /bot-score warning|Fraud_UserWarning_BotScore_UX/i, status: 'Restricted' },
+    { kind: 'rate-limit', re: /service rate limit/i, status: 'Rate Limited' },
+    { kind: 'access-rejected', re: /service rejected account access/i, status: 'Access Rejected' }
+];
+
+function classifyDeferral(accountEvent, logContent, telemetry) {
+    const reasonText = accountEvent && accountEvent.reason ? String(accountEvent.reason) : '';
+    const isSkipOrPartial = accountEvent && (accountEvent.status === 'skipped' || accountEvent.status === 'partial');
+
+    if (reasonText) {
+        const hit = V5_DEFERRALS.find((d) => d.re.test(reasonText));
+        if (hit) return { kind: hit.kind, status: hit.status, reason: reasonText };
+    }
+
+    if (isSkipOrPartial && accountEvent.status === 'skipped') {
+        if (telemetry && telemetry.warning_status === 'restricted') {
+            return {
+                kind: 'bot-score',
+                status: 'Restricted',
+                reason: reasonText || 'Microsoft bot-score warning detected'
+            };
+        }
+        return {
+            kind: 'skipped',
+            status: 'Incomplete',
+            reason: reasonText || 'Account skipped'
+        };
+    }
+
+    // Fallback scan for older logs without structured ACCOUNT-SKIP lines
+    if (logContent && (!accountEvent || accountEvent.status !== 'completed')) {
+        const text = String(logContent);
+        if (/Microsoft bot-score warning detected|Fraud_UserWarning_BotScore_UX/i.test(text)) {
+            return {
+                kind: 'bot-score',
+                status: 'Restricted',
+                reason: 'Microsoft bot-score warning detected'
+            };
+        }
+    }
+
+    return null;
+}
+
+// Evaluate complete run outcome, telemetry payload, and counter increment guard
+function evaluateRunOutcome(logContent, exitCode = 0) {
+    const text = String(logContent || '');
+    const telemetry = parseBotScoreTelemetry(text);
+    const accountEvent = parseAccountSummaryEvent(text);
+    const summaryMatch = text.match(
+        /Completed all accounts \|.*pointsGained=(\d+).*previousBalance=(\d+).*currentBalance=(\d+).*runtimeMinutes=([\d.]+)/i
+    );
+
+    let pointsGained = null;
+    let previousBalance = null;
+    let currentBalance = null;
+    let runtimeMinutes = null;
+
+    if (summaryMatch) {
+        pointsGained = parseInt(summaryMatch[1], 10);
+        previousBalance = parseInt(summaryMatch[2], 10);
+        currentBalance = parseInt(summaryMatch[3], 10);
+        runtimeMinutes = parseFloat(summaryMatch[4]);
+    } else if (accountEvent) {
+        pointsGained = accountEvent.pointsGained;
+        previousBalance = accountEvent.previousBalance;
+        currentBalance = accountEvent.currentBalance;
+        runtimeMinutes =
+            accountEvent.durationSeconds !== null
+                ? Number((accountEvent.durationSeconds / 60).toFixed(1))
+                : null;
+    }
+
+    const deferral = classifyDeferral(accountEvent, text, telemetry);
+
+    let status = 'Finished';
+    if (deferral && ['bot-score', 'rate-limit', 'access-rejected'].includes(deferral.kind)) {
+        status = deferral.status;
+    } else if (accountEvent && accountEvent.status === 'skipped') {
+        status = 'Incomplete';
+    } else if (summaryMatch) {
+        status = 'Finished';
+    } else {
+        // Evaluate failure signatures
+        if (/suspended/i.test(text)) {
+            status = 'Suspended';
+        } else if (/locked/i.test(text)) {
+            status = 'Locked';
+        } else if (/2FA|two-factor|authenticator/i.test(text)) {
+            status = '2FA Required';
+        } else if (/password|credentials/i.test(text) && exitCode !== 0) {
+            status = 'Bad Password';
+        } else if (/proxy/i.test(text) && exitCode !== 0) {
+            status = 'Proxy Error';
+        } else if (exitCode !== 0) {
+            status = 'Failed';
+        } else {
+            status = 'Incomplete';
+        }
+    }
+
+    const isDeferralStatus = ['Restricted', 'Rate Limited', 'Access Rejected'].includes(status);
+    const shouldIncrementCounters =
+        !isDeferralStatus && (status === 'Finished' || (pointsGained !== null && pointsGained > 0));
+
+    // Build purely additive telemetry fields (preserve existing rbs* fields when absent)
+    const telemetryFields = {};
+    if (telemetry) {
+        Object.assign(telemetryFields, telemetry);
+    }
+    if (deferral && deferral.kind === 'bot-score') {
+        telemetryFields.warning_status = 'restricted';
+        const existingWarn = telemetryFields.bot_warnings || '';
+        if (!/Fraud_UserWarning_BotScore_UX/i.test(existingWarn)) {
+            telemetryFields.bot_warnings = existingWarn
+                ? `${existingWarn},Fraud_UserWarning_BotScore_UX`
+                : 'Fraud_UserWarning_BotScore_UX';
+        }
+        telemetryFields.deferral_kind = deferral.kind;
+        telemetryFields.deferral_reason = deferral.reason;
+    } else if (deferral) {
+        telemetryFields.deferral_kind = deferral.kind;
+        telemetryFields.deferral_reason = deferral.reason;
+    } else if (status === 'Finished') {
+        telemetryFields.deferral_kind = null;
+        telemetryFields.deferral_reason = null;
+    }
+
+    return {
+        status,
+        pointsGained,
+        previousBalance,
+        currentBalance,
+        runtimeMinutes,
+        deferral,
+        telemetry,
+        telemetryFields,
+        isDeferralStatus,
+        shouldIncrementCounters
+    };
+}
+
 // Escape special regex characters in email strings
 function escapeRegex(str) {
     return String(str).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -207,40 +464,18 @@ async function main() {
         exitCode = parseInt(rawCode, 10) || 0;
     }
 
-    // Check for Run-End summary line
-    // e.g.: Completed all accounts | accountsProcessed=1 | pointsGained=250 | previousBalance=12000 | currentBalance=12250 | runtimeMinutes=12.4
-    const summaryMatch = logContent.match(/Completed all accounts \|.*pointsGained=(\d+).*previousBalance=(\d+).*currentBalance=(\d+).*runtimeMinutes=([\d.]+)/i);
-
-    let pointsGained = null;
-    let previousBalance = null;
-    let currentBalance = null;
-    let runtimeMinutes = null;
-    let status = 'Finished';
-
-    if (summaryMatch) {
-        pointsGained = parseInt(summaryMatch[1], 10);
-        previousBalance = parseInt(summaryMatch[2], 10);
-        currentBalance = parseInt(summaryMatch[3], 10);
-        runtimeMinutes = parseFloat(summaryMatch[4]);
-        status = 'Finished';
-    } else {
-        // Evaluate failure signatures
-        if (/suspended/i.test(logContent)) {
-            status = 'Suspended';
-        } else if (/locked/i.test(logContent)) {
-            status = 'Locked';
-        } else if (/2FA|two-factor|authenticator/i.test(logContent)) {
-            status = '2FA Required';
-        } else if (/password|credentials/i.test(logContent) && exitCode !== 0) {
-            status = 'Bad Password';
-        } else if (/proxy/i.test(logContent) && exitCode !== 0) {
-            status = 'Proxy Error';
-        } else if (exitCode !== 0) {
-            status = 'Failed';
-        } else {
-            status = 'Incomplete';
-        }
-    }
+    const outcome = evaluateRunOutcome(logContent, exitCode);
+    const {
+        status,
+        pointsGained,
+        previousBalance,
+        currentBalance,
+        runtimeMinutes,
+        deferral,
+        telemetry,
+        telemetryFields,
+        shouldIncrementCounters
+    } = outcome;
 
     console.log('=====================================================');
     console.log('  Dual-Mode Post-Run Telemetry');
@@ -248,10 +483,21 @@ async function main() {
     console.log(`  Target Slot       : Slot ${effectiveSlot}${effectiveSlot !== parseInt(rawSlot, 10) ? ` (via Runner ${rawSlot})` : ''}`);
     console.log(`  Cluster Partition : Cluster ${dataCluster.clusterIndex} (via ${dataCluster.source})`);
     console.log(`  Execution Status  : ${status}`);
+    if (telemetryFields.warning_status) {
+        console.log(`  Warning Status    : ${telemetryFields.warning_status}${telemetryFields.bot_warnings ? ` (${telemetryFields.bot_warnings})` : ''}`);
+    }
+    if (deferral) {
+        console.log(`  Deferral          : ${deferral.kind} (${deferral.reason})`);
+    }
+    if (telemetry) {
+        console.log(`  Bot Score Fields  : src=${telemetry.bot_score_source ?? 'none'} | rbs=${telemetry.rbs ?? 'none'} | rbsUpd=${telemetry.rbs_upd ?? 'none'} | serpUpd=${telemetry.serp_bot_score_upd ?? 'none'} | adsUpd=${telemetry.ads_bot_score_upd ?? 'none'}`);
+    }
     if (currentBalance !== null) {
-        console.log(`  Points Gained     : +${pointsGained}`);
+        console.log(`  Points Gained     : +${pointsGained !== null ? pointsGained : 'unknown'}`);
         console.log(`  Current Balance   : ${currentBalance}`);
-        console.log(`  Runtime           : ${runtimeMinutes} minutes`);
+        if (runtimeMinutes !== null) {
+            console.log(`  Runtime           : ${runtimeMinutes} minutes`);
+        }
     }
     console.log('=====================================================');
 
@@ -283,22 +529,36 @@ async function main() {
             // Update rewards_accounts collection (matches MSR-Database core dashboard)
             const updateFields = {
                 status: status,
-                last_updated_at: new Date().toISOString()
+                last_updated_at: new Date().toISOString(),
+                ...telemetryFields
             };
+
+            const warnSuffix = telemetryFields.warning_status
+                ? ` | Warn: ${telemetryFields.warning_status}`
+                : '';
+
+            if (deferral && outcome.isDeferralStatus) {
+                const warnLabel = telemetryFields.bot_warnings || deferral.reason;
+                const rbsPart = telemetry && telemetry.rbs !== null ? ` | RBS: ${telemetry.rbs}` : '';
+                updateFields.logs = `Status: ${status} | Reason: ${warnLabel}${rbsPart}`;
+            } else if (currentBalance !== null) {
+                const ptsText = pointsGained !== null ? `+${pointsGained}` : 'unknown';
+                const timeText = runtimeMinutes !== null ? `${runtimeMinutes}m` : 'n/a';
+                updateFields.logs = `Points: ${ptsText} | Balance: ${currentBalance} | Time: ${timeText}${warnSuffix}`;
+            } else {
+                updateFields.logs = `Execution finished with status: ${status} (Exit Code: ${exitCode})${warnSuffix}`;
+            }
 
             if (currentBalance !== null) {
                 updateFields.total_points = currentBalance;
-                updateFields.logs = `Points: +${pointsGained} | Balance: ${currentBalance} | Time: ${runtimeMinutes}m`;
-            } else {
-                updateFields.logs = `Execution finished with status: ${status} (Exit Code: ${exitCode})`;
             }
 
             const rewardsUpdateOp = {
                 $set: updateFields
             };
 
-            // Increment run_days and offline_run_days if run completed or earned points
-            if (status === 'Finished' || (pointsGained !== null && pointsGained > 0)) {
+            // Increment run_days and offline_run_days only on non-deferred completed/earning runs
+            if (shouldIncrementCounters) {
                 rewardsUpdateOp.$inc = { run_days: 1, offline_run_days: 1, active_streak_days: 1 };
             }
 
@@ -318,8 +578,8 @@ async function main() {
                         inheritedClusterIndex = inherited.clusterIndex;
 
                         // Inherit prior run_days, synced_offline_run_days, and active_streak_days
-                        updateFields.run_days = (inherited.doc.run_days || 0) + (status === 'Finished' || (pointsGained !== null && pointsGained > 0) ? 1 : 0);
-                        updateFields.offline_run_days = (inherited.doc.offline_run_days || 0) + (status === 'Finished' || (pointsGained !== null && pointsGained > 0) ? 1 : 0);
+                        updateFields.run_days = (inherited.doc.run_days || 0) + (shouldIncrementCounters ? 1 : 0);
+                        updateFields.offline_run_days = (inherited.doc.offline_run_days || 0) + (shouldIncrementCounters ? 1 : 0);
                         updateFields.synced_offline_run_days = inherited.doc.synced_offline_run_days || 0;
                         updateFields.active_streak_days = inherited.doc.active_streak_days || 0;
                         if (inherited.doc.notes) updateFields.notes = inherited.doc.notes;
@@ -382,7 +642,8 @@ async function main() {
                     slot: effectiveSlot,
                     cluster_index: dataCluster.clusterIndex || 1,
                     timestamp: new Date().toISOString(),
-                    created_at: Date.now()
+                    created_at: Date.now(),
+                    ...telemetryFields
                 };
 
                 await db.collection('rewards_daily_history').updateOne(
@@ -405,7 +666,8 @@ async function main() {
             // Also update farming_accounts collection
             const farmingUpdate = {
                 last_status: status,
-                last_run: new Date().toISOString()
+                last_run: new Date().toISOString(),
+                ...telemetryFields
             };
             if (currentBalance !== null) {
                 farmingUpdate.total_points = currentBalance;
@@ -414,7 +676,7 @@ async function main() {
             const farmingUpdateOp = {
                 $set: farmingUpdate
             };
-            if (status === 'Finished' || (pointsGained !== null && pointsGained > 0)) {
+            if (shouldIncrementCounters) {
                 farmingUpdateOp.$inc = { active_streak_days: 1 };
             }
 
@@ -456,19 +718,26 @@ async function main() {
 
     // 4. Send Fallback Discord Notification If Bot Exited Non-Zero
     if (discordWebhookUrl && status !== 'Finished') {
-        const color = status === 'Suspended' || status === 'Locked' ? 0xff0000 : 0xffaa00;
+        const color = status === 'Suspended' || status === 'Locked' || status === 'Restricted' ? 0xff0000 : 0xffaa00;
         const slotDesc = effectiveSlot !== parseInt(rawSlot, 10) ? `Slot ${effectiveSlot} • via Runner ${rawSlot}` : `Slot ${effectiveSlot}`;
+        const embedFields = [
+            { name: 'Status', value: status, inline: true },
+            { name: 'Exit Code', value: String(exitCode), inline: true }
+        ];
+        if (telemetryFields.warning_status) {
+            embedFields.push({ name: 'Warning Status', value: telemetryFields.warning_status, inline: true });
+        }
+        if (deferral && deferral.reason) {
+            embedFields.push({ name: 'Deferral Reason', value: deferral.reason, inline: false });
+        }
+        embedFields.push({ name: 'Timestamp', value: new Date().toUTCString(), inline: false });
         const embedPayload = {
             embeds: [
                 {
                     title: `⚠️ Account Alert: ${accountEmail}`,
                     description: `Farming completed with status **${status}** (${slotDesc})`,
                     color: color,
-                    fields: [
-                        { name: 'Status', value: status, inline: true },
-                        { name: 'Exit Code', value: String(exitCode), inline: true },
-                        { name: 'Timestamp', value: new Date().toUTCString(), inline: false }
-                    ],
+                    fields: embedFields,
                     footer: { text: 'MSR Dual-Mode Autonomous Runner' }
                 }
             ]
@@ -478,7 +747,16 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error('[log-run-mongo] Uncaught Exception:', err);
-    process.exit(0); // Non-fatal so workflow doesn't fail on reporting
-});
+module.exports = {
+    parseBotScoreTelemetry,
+    parseAccountSummaryEvent,
+    classifyDeferral,
+    evaluateRunOutcome
+};
+
+if (require.main === module) {
+    main().catch((err) => {
+        console.error('[log-run-mongo] Uncaught Exception:', err);
+        process.exit(0); // Non-fatal so workflow doesn't fail on reporting
+    });
+}
